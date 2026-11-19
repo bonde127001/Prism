@@ -61,8 +61,26 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android
+        env:
+          RUSTUP_USE_CURL: "1"
+
+      - name: Pre-install Android Rust targets (with retry)
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          for target in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
+            for i in 1 2 3 4 5; do
+              echo "Installing $target (attempt $i/5)..."
+              if rustup target add "$target"; then
+                break
+              fi
+              if [ "$i" -eq 5 ]; then
+                echo "Failed to install $target after 5 attempts"
+                exit 1
+              fi
+              sleep $((i * 5))
+            done
+          done
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -132,6 +150,8 @@ jobs:
           fi
 
       - name: Init Android project
+        env:
+          RUSTUP_USE_CURL: "1"
         run: npx tauri android init
 
       - name: Inject Android VPN components
@@ -241,8 +261,26 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+        env:
+          RUSTUP_USE_CURL: "1"
+
+      - name: Pre-install iOS Rust targets (with retry)
+        env:
+          RUSTUP_USE_CURL: "1"
+        run: |
+          for target in aarch64-apple-ios x86_64-apple-ios aarch64-apple-ios-sim; do
+            for i in 1 2 3 4 5; do
+              echo "Installing $target (attempt $i/5)..."
+              if rustup target add "$target"; then
+                break
+              fi
+              if [ "$i" -eq 5 ]; then
+                echo "Failed to install $target after 5 attempts"
+                exit 1
+              fi
+              sleep $((i * 5))
+            done
+          done
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -285,6 +323,8 @@ jobs:
           fi
 
       - name: Init iOS project
+        env:
+          RUSTUP_USE_CURL: "1"
         run: npx tauri ios init
 
       - name: Sync iOS app icons
@@ -432,6 +472,8 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        env:
+          RUSTUP_USE_CURL: "1"
         with:
           targets: ${{ matrix.target }}
 
