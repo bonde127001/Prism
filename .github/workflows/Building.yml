@@ -393,7 +393,7 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -switch /Applications/Xcode.app
 
-      - name: Pre-check ALL Swift sources against iPhoneOS SDK (Fail-Fast in 3s)
+      - name: Pre-check Swift sources against iPhoneOS SDK (Fail-Fast in 3s)
         shell: bash
         run: |
           set -e
@@ -422,6 +422,27 @@ jobs:
             src-tauri/mobile-src/ios/PrismVPN/PacketTunnelProvider.swift
           echo "✅ PacketTunnelProvider.swift typecheck passed"
 
+      - name: Fetch geo databases
+        run: node scripts/fetch-kernel.cjs --geo-only
+
+      - name: Install frontend dependencies
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci || npm install
+          else
+            npm install
+          fi
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Pre-check Rust iOS target (Fail-Fast)
+        shell: bash
+        run: |
+          set -e
+          test -f src-tauri/binaries/geoip.db
+          test -f src-tauri/binaries/geosite.db
+          test -d dist
           cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-apple-ios --lib
           echo "✅ Rust aarch64-apple-ios check passed"
 
@@ -429,9 +450,6 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-
-      - name: Fetch geo databases
-        run: node scripts/fetch-kernel.cjs --geo-only
 
       - name: Build embedded iOS kernel
         working-directory: src-tauri/ios-kernel
@@ -449,14 +467,6 @@ jobs:
             -trimpath -ldflags="-s -w" \
             -o libprismkernel.a .
           ls -lh libprismkernel.a libprismkernel.h
-
-      - name: Install frontend dependencies
-        run: |
-          if [ -f package-lock.json ]; then
-            npm ci || npm install
-          else
-            npm install
-          fi
 
       - name: Init iOS project
         env:
