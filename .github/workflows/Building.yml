@@ -1,5 +1,8 @@
 name: Mobile & macOS Build
 
+# 手动触发（支持跨仓库指定 repo/ref）或推送 main / tag v*：
+# 产出 Android APK、TrollStore（巨魔）未签名 IPA 与 macOS DMG（ARM + Intel）
+# tag 触发时额外作为 Release asset 上传
 on:
   workflow_dispatch:
     inputs:
@@ -18,13 +21,20 @@ on:
 permissions:
   contents: write
 
+env:
+  # 源码路径脱敏：全平台发布包中不残留 CI 工作目录与宿主机绝对路径
+  RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/prism
+
 jobs:
   android:
     name: Build Android APK
     runs-on: ubuntu-24.04
     env:
+      # init / build 两个步骤都要通过 NDK_HOME 找到 NDK；
+      # 路径为 GitHub Ubuntu runner 标准 SDK 位置
       NDK_HOME: /usr/local/lib/android/sdk/ndk/27.2.12479018
     steps:
+      # 清理预装大型工具链，释放 ~20GB 空间避免 "No space left on device"
       - name: Free disk space
         shell: bash
         run: |
@@ -58,28 +68,28 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         env:
           RUSTUP_USE_CURL: "1"
 
-      - name: Pre-install Android Rust targets (with retry)
+      # APK-3：仅构建 aarch64（arm64-v8a）真机架构，保留重试与 curl 兜底
+      - name: Pre-install Android Rust target (with retry)
         env:
           RUSTUP_USE_CURL: "1"
         run: |
-          for target in aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android; do
-            for i in 1 2 3 4 5; do
-              echo "Installing $target (attempt $i/5)..."
-              if rustup target add "$target"; then
-                break
-              fi
-              if [ "$i" -eq 5 ]; then
-                echo "Failed to install $target after 5 attempts"
-                exit 1
-              fi
-              sleep $((i * 5))
-            done
+          for i in 1 2 3 4 5; do
+            echo "Installing aarch64-linux-android (attempt $i/5)..."
+            if rustup target add aarch64-linux-android; then
+              break
+            fi
+            if [ "$i" -eq 5 ]; then
+              echo "Failed to install aarch64-linux-android after 5 attempts"
+              exit 1
+            fi
+            sleep $((i * 5))
           done
 
       - name: Rust cache
@@ -92,6 +102,72 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Gradle cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流：
+      # 通过全局 init.d 脚本把 Google 官方 Maven Central 镜像置于仓库首位，
+      # 并重写所有直连 repo.maven.apache.org 的仓库（同时覆盖 :buildSrc 与主工程）。
+      - name: Configure Gradle Maven Central mirror
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
+          def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2"
+
+          def applyMirror = { RepositoryHandler repos ->
+              repos.all { ArtifactRepository repo ->
+                  if (repo instanceof MavenArtifactRepository) {
+                      def u = repo.url.toString()
+                      if (u.startsWith("https://repo.maven.apache.org/maven2")
+                              || u.startsWith("https://repo1.maven.org/maven2")) {
+                          repo.setUrl(GOOGLE_MAVEN_CENTRAL)
+                      }
+                  }
+              }
+              def existing = repos.findByName("GoogleMavenCentralMirror")
+              if (existing == null) {
+                  existing = repos.maven {
+                      name = "GoogleMavenCentralMirror"
+                      url = uri(GOOGLE_MAVEN_CENTRAL)
+                  }
+              }
+              repos.remove(existing)
+              repos.addFirst(existing)
+          }
+
+          gradle.beforeSettings { settings ->
+              applyMirror(settings.pluginManagement.repositories)
+              applyMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          gradle.settingsEvaluated { settings ->
+              applyMirror(settings.pluginManagement.repositories)
+              applyMirror(settings.dependencyResolutionManagement.repositories)
+          }
+
+          gradle.allprojects { proj ->
+              applyMirror(proj.buildscript.repositories)
+              try {
+                  applyMirror(proj.repositories)
+              } catch (Throwable ignored) {
+                  // FAIL_ON_PROJECT_REPOS mode: already handled in settings above
+              }
+          }
+          EOF
+          cat >> "$HOME/.gradle/gradle.properties" <<'EOF'
+          systemProp.org.gradle.internal.http.connectionTimeout=60000
+          systemProp.org.gradle.internal.http.socketTimeout=60000
+          org.gradle.workers.max=4
+          EOF
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
@@ -300,8 +376,24 @@ jobs:
           echo "Uploaded log artifact: android-prebuild-logs"
           exit 1
 
+      # 开启详细日志；APK-3：--target aarch64 单架构
+      # 加入最多 3 次退避重试，抵御 Maven/Gradle 仓库瞬时 429 或网络波动
       - name: Build APK
-        run: npx tauri android build --apk --target aarch64 --verbose
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            echo "=== Building Android APK (attempt $attempt/3) ==="
+            if npx tauri android build --apk --target aarch64 --verbose; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Android APK build failed after 3 attempts"
+              exit 1
+            fi
+            wait_sec=$((attempt * 15))
+            echo "Build attempt $attempt failed, retrying in ${wait_sec}s..."
+            sleep "$wait_sec"
+          done
 
       - name: Sign APK
         shell: bash
@@ -361,12 +453,14 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 20
+          cache: npm
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         env:
           RUSTUP_USE_CURL: "1"
 
+      # 【APC8 任务7】预装 3 个 iOS Rust target（带重试与退避）
       - name: Pre-install iOS Rust targets (with retry)
         env:
           RUSTUP_USE_CURL: "1"
@@ -393,6 +487,7 @@ jobs:
       - name: Select Xcode
         run: sudo xcode-select -switch /Applications/Xcode.app
 
+      # 【APP-13 任务2】3 秒 Fail-Fast 预检：对扩展源码先做 swiftc -typecheck
       - name: Pre-check Swift sources against iPhoneOS SDK (Fail-Fast in 3s)
         shell: bash
         run: |
@@ -436,6 +531,8 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      # 【APP27 任务3.2】Rust iOS 目标编译器验真（在 geoip/geosite 与 dist 就绪后执行，
+      # 绝不允许带病进入耗时的 Go 内核编译与 Xcode Archive 阶段）
       - name: Pre-check Rust iOS target (Fail-Fast)
         shell: bash
         run: |
@@ -538,7 +635,7 @@ jobs:
           fi
           echo "app: $APP  exec: $EXEC  appex: $APPEX"
 
-          # 0. 强制竖屏双重保险
+          # ==================== 0. 强制竖屏双重保险（IPA-3 任务1）====================
           for KEY in UISupportedInterfaceOrientations UISupportedInterfaceOrientations~ipad; do
             plutil -remove "$KEY" "$APP/Info.plist" >/dev/null 2>&1 || true
             plutil -insert "$KEY" -json '["UIInterfaceOrientationPortrait"]' "$APP/Info.plist"
@@ -546,7 +643,7 @@ jobs:
           done
           plutil -lint "$APP/Info.plist"
 
-          # 1. 深度清理（必须在签名前）
+          # ==================== 1. 深度清理（必须在签名前）====================
           if [ -n "$APPEX" ]; then
             rm -rf "$APPEX/Frameworks"
             echo "Removed appex Frameworks (if any)"
@@ -570,7 +667,7 @@ jobs:
             echo "embedded source: $f ($(du -h "src-tauri/binaries/$f" | cut -f1))"
           done
 
-          # 2. 属性对齐（必须在签名前）
+          # ==================== 2. 属性对齐（必须在签名前）====================
           APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
           RUN_NUM=${GITHUB_RUN_NUMBER:-$(date +%s)}
           BUILD_NUM=$((200 + RUN_NUM))
@@ -598,7 +695,7 @@ jobs:
           fi
           echo "build tag: $BUILD_NUM"
 
-          # 3. RPATH 重排（仅限主程序）
+          # ==================== 3. RPATH 重排（仅限主程序！）====================
           MAIN_EXEC_PATH="$APP/$EXEC"
           chmod +x "$MAIN_EXEC_PATH"
           echo "Rewriting rpaths for: $MAIN_EXEC_PATH"
@@ -619,7 +716,7 @@ jobs:
           echo "--- rpaths after rewrite ---"
           otool -l "$MAIN_EXEC_PATH" | grep -A2 LC_RPATH | grep path
 
-          # 3.2 appex RPATH 校验（只校验不重写）
+          # ==================== 3.2 appex RPATH 校验（只校验不重写）====================
           if [ -n "$APPEX" ] && [ -n "$APPEX_EXEC" ]; then
             APPEX_FIRST_RPATH=$(otool -l "$APPEX/$APPEX_EXEC" | awk '
               /cmd LC_RPATH/ { want=1; next }
@@ -632,7 +729,7 @@ jobs:
             fi
           fi
 
-          # 3.5 编译 PrismHelper（随包 root helper）
+          # ==================== 3.5 编译 PrismHelper（随包 root helper）====================
           HELPER_SRC="$PWD/src-tauri/mobile-src/ios/Helper/PrismHelper.swift"
           HELPER_BIN="$APP/PrismHelper"
           if xcrun -sdk iphoneos swiftc -O \
@@ -642,6 +739,7 @@ jobs:
             -Xlinker -rpath -Xlinker @executable_path/Frameworks \
             -framework Foundation -framework CoreServices -framework Security \
             -o "$HELPER_BIN" "$HELPER_SRC" 2>&1; then
+            strip -x "$HELPER_BIN" 2>/dev/null || true
             chmod +x "$HELPER_BIN"
             file "$HELPER_BIN"
             echo "PrismHelper compiled: $(du -h "$HELPER_BIN" | cut -f1)"
@@ -650,7 +748,7 @@ jobs:
             exit 1
           fi
 
-          # 4. 最终签名封印（必须在所有修改完成后）
+          # ==================== 4. 最终签名封印（必须在所有修改完成后）====================
           LIST=$(mktemp)
           find "$APP" -type f | while IFS= read -r f; do
             if file "$f" | grep -q "Mach-O"; then echo "$f"; fi
@@ -661,7 +759,11 @@ jobs:
             if [[ "$bin" == *".appex/"* ]]; then
               continue
             fi
-            if [ "$bin" = "$APP/$EXEC" ] || [ "$bin" = "$APP/PrismHelper" ]; then
+            if [ "$bin" = "$APP/$EXEC" ]; then
+              codesign --force --sign - \
+                --entitlements "$PWD/src-tauri/TrollStore.entitlements.plist" \
+                "$bin"
+            elif [ "$bin" = "$APP/PrismHelper" ]; then
               codesign --force --sign - \
                 --entitlements "$PWD/src-tauri/TrollStore.entitlements.plist" \
                 --generate-entitlement-der \
@@ -675,7 +777,6 @@ jobs:
             chmod +x "$APPEX/$APPEX_EXEC"
             codesign --force --sign - \
               --entitlements "$PWD/src-tauri/gen/apple/PrismVPN/PrismVPN.entitlements.plist" \
-              --generate-entitlement-der \
               "$APPEX/$APPEX_EXEC"
             rm -rf "$APPEX/_CodeSignature"
             echo "--- appex binary codesign (no CodeResources, FlClash-style): $APPEX ---"
@@ -694,7 +795,7 @@ jobs:
 
           rm -f "$APP/embedded.mobileprovision" "$APPEX/embedded.mobileprovision" 2>/dev/null || true
 
-          # 硬校验（签名后只读检查）
+          # ==================== 硬校验（签名后只读检查）====================
           if [ -z "$APPEX" ]; then
             echo "::error::PrismVPN.appex missing from PlugIns"
             exit 1
@@ -799,7 +900,7 @@ jobs:
           fi
           echo "all referenced Swift runtime libraries resolve (system-first rpath)"
 
-          # 5. 压缩出包前强制恢复可执行权限
+          # ==================== 5. 压缩出包 ====================
           chmod +x "$APP/$EXEC"
           find "$APP/PlugIns" -maxdepth 1 -name "*.appex" -type d | while IFS= read -r appex; do
             chmod +x "$appex/$(plutil -extract CFBundleExecutable raw "$appex/Info.plist")"
@@ -827,19 +928,9 @@ jobs:
           fail_on_unmatched_files: false
           overwrite_files: true
 
-  macos:
-    name: Build macOS DMG (${{ matrix.arch }})
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: aarch64
-            target: aarch64-apple-darwin
-            sb_arch: arm64
-          - arch: x64
-            target: x86_64-apple-darwin
-            sb_arch: amd64
+  build-macos:
+    name: Build macOS DMG
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
         with:
@@ -847,42 +938,40 @@ jobs:
           ref: ${{ github.event.inputs.target_ref || 'main' }}
           token: ${{ secrets.REMOTE_PAT || github.token }}
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
+          cache: npm
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         env:
           RUSTUP_USE_CURL: "1"
 
-      - name: Pre-install macOS Rust target (with retry)
+      - name: Pre-install macOS Rust targets (with retry)
         env:
           RUSTUP_USE_CURL: "1"
         run: |
-          for i in 1 2 3 4 5; do
-            echo "Installing ${{ matrix.target }} (attempt $i/5)..."
-            if rustup target add "${{ matrix.target }}"; then
-              break
-            fi
-            if [ "$i" -eq 5 ]; then
-              echo "Failed to install ${{ matrix.target }} after 5 attempts"
-              exit 1
-            fi
-            sleep $((i * 5))
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            for i in 1 2 3 4 5; do
+              echo "Installing $target (attempt $i/5)..."
+              if rustup target add "$target"; then
+                break
+              fi
+              if [ "$i" -eq 5 ]; then
+                echo "Failed to install $target after 5 attempts"
+                exit 1
+              fi
+              sleep $((i * 5))
+            done
           done
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
-          key: macos-${{ matrix.arch }}
+          workspaces: src-tauri -> target
 
-      - name: Select Xcode
-        run: sudo xcode-select -switch /Applications/Xcode.app
-
-      - name: Install frontend dependencies
+      - name: Install frontend deps
         run: |
           if [ -f package-lock.json ]; then
             npm ci || npm install
@@ -890,104 +979,76 @@ jobs:
             npm install
           fi
 
-      - name: Fetch macOS kernel and geo databases
+      # 桌面端 sing-box 以 sidecar 随包分发（bundle.externalBin），
+      # 构建前必须按目标平台抓取，否则 tauri build 会因缺少 externalBin 失败
+      - name: Fetch sing-box sidecar (aarch64)
+        run: node scripts/fetch-kernel.cjs --triplet aarch64-apple-darwin
+
+      - name: Fetch sing-box sidecar (x86_64)
+        run: node scripts/fetch-kernel.cjs --triplet x86_64-apple-darwin
+
+      # 硬校验：sidecar + geo 数据库必须就位（无 runtime 下载）
+      - name: Verify bundled kernel & geo databases
         shell: bash
         run: |
           set -e
-          mkdir -p src-tauri/binaries src-tauri/resources
-          node scripts/fetch-kernel.cjs --triplet ${{ matrix.target }} || node scripts/fetch-kernel.cjs --geo-only
-
-          TARGET_BIN="src-tauri/binaries/sing-box-${{ matrix.target }}"
-          SB_VER="1.11.3"
-          if [ ! -f "$TARGET_BIN" ] || ! file "$TARGET_BIN" | grep -qi "${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}"; then
-            echo "Downloading sing-box v${SB_VER} for darwin-${{ matrix.sb_arch }} -> $TARGET_BIN"
-            TMP_DIR=$(mktemp -d)
-            TARBALL="sing-box-${SB_VER}-darwin-${{ matrix.sb_arch }}.tar.gz"
-            curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/${TARBALL}" -o "$TMP_DIR/$TARBALL"
-            tar -xzf "$TMP_DIR/$TARBALL" -C "$TMP_DIR"
-            cp -f "$TMP_DIR/sing-box-${SB_VER}-darwin-${{ matrix.sb_arch }}/sing-box" "$TARGET_BIN"
-            rm -rf "$TMP_DIR"
-          fi
-
-          chmod +x "$TARGET_BIN"
-          cp -f "$TARGET_BIN" "src-tauri/binaries/sing-box"
-          test -f "$TARGET_BIN"
+          test -f src-tauri/binaries/sing-box-aarch64-apple-darwin
+          test -f src-tauri/binaries/sing-box-x86_64-apple-darwin
           test -f src-tauri/binaries/geoip.db
           test -f src-tauri/binaries/geosite.db
-          file "$TARGET_BIN"
-
-      - name: Ensure valid macOS entitlements.plist
-        shell: bash
-        run: |
-          set -e
-          cat > src-tauri/entitlements.plist <<'EOF'
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>com.apple.security.cs.allow-jit</key>
-            <true/>
-            <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
-            <true/>
-            <key>com.apple.security.cs.disable-library-validation</key>
-            <true/>
-            <key>com.apple.security.network.client</key>
-            <true/>
-            <key>com.apple.security.network.server</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-          plutil -lint src-tauri/entitlements.plist
-          cp -f src-tauri/entitlements.plist entitlements.plist
+          echo "all required files present"
 
       - name: Build frontend
         run: npm run build
 
-      - name: Build macOS App and DMG
-        env:
-          CI: "true"
+      # Apple Silicon 主分发架构
+      - name: Build aarch64 DMG
+        run: npx tauri build --bundles dmg --target aarch64-apple-darwin
+
+      # Intel 兼容
+      - name: Build x86_64 DMG
+        run: npx tauri build --bundles dmg --target x86_64-apple-darwin
+
+      - name: Rename DMGs with version
         shell: bash
         run: |
           set -e
-          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          npx tauri build --target ${{ matrix.target }} --bundles app --verbose
+          VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          echo "version: $VERSION"
+          cd src-tauri/target
+          for TRIPLET in aarch64-apple-darwin x86_64-apple-darwin; do
+            for DMG in "$TRIPLET"/release/bundle/dmg/*.dmg; do
+              [ -f "$DMG" ] || continue
+              ARCH=$(echo "$TRIPLET" | sed 's/-apple-darwin//')
+              NEW="Prism_${VERSION}_macOS_${ARCH}.dmg"
+              mv -v "$DMG" "$NEW"
+            done
+          done
+          ls -lh *.dmg
 
-          APP_DIR="src-tauri/target/${{ matrix.target }}/release/bundle/macos"
-          APP_BUNDLE=$(find "$APP_DIR" -maxdepth 1 -name "*.app" -type d | head -1)
-          test -n "$APP_BUNDLE"
-
-          xattr -crs "$APP_BUNDLE" || true
-          find "$APP_BUNDLE" -type f -name "sing-box*" -exec chmod +x {} + 2>/dev/null || true
-          codesign --force --deep --sign - --entitlements src-tauri/entitlements.plist "$APP_BUNDLE"
-
-          STAGE_DIR=$(mktemp -d)
-          cp -R "$APP_BUNDLE" "$STAGE_DIR/"
-          ln -s /Applications "$STAGE_DIR/Applications"
-
-          OUT_DMG="$PWD/Prism-${APP_VERSION}-macos-${{ matrix.arch }}.dmg"
-          rm -f "$OUT_DMG"
-          hdiutil create \
-            -volname "Prism" \
-            -srcfolder "$STAGE_DIR" \
-            -ov -format UDZO \
-            "$OUT_DMG"
-          rm -rf "$STAGE_DIR"
-          ls -lh "$OUT_DMG"
-
-      - name: Upload macOS DMG
+      - name: Upload macOS DMG (aarch64)
         uses: actions/upload-artifact@v4
         with:
-          name: Prism-macos-${{ matrix.arch }}-dmg
-          path: Prism-*-macos-${{ matrix.arch }}.dmg
+          name: Prism-macos-dmg-aarch64
+          path: src-tauri/target/Prism_*_macOS_aarch64.dmg
           if-no-files-found: error
 
-      - name: Upload macOS DMG to Release
+      - name: Upload macOS DMG (x86_64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Prism-macos-dmg-x86_64
+          path: src-tauri/target/Prism_*_macOS_x86_64.dmg
+          if-no-files-found: warn
+
+      # tag 构建时把两套 DMG（ARM + Intel）直接追加到 Release Draft
+      - name: Upload DMG to Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
           draft: true
-          files: Prism-*-macos-${{ matrix.arch }}.dmg
+          files: |
+            src-tauri/target/Prism_*_macOS_aarch64.dmg
+            src-tauri/target/Prism_*_macOS_x86_64.dmg
           fail_on_unmatched_files: false
           overwrite_files: true
