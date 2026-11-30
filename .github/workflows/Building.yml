@@ -109,7 +109,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流
+      # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流：
+      # 通过全局 init.d 脚本重写直连 repo.maven.apache.org 的仓库并把 Google 官方
+      # Maven Central 镜像置于首位（同时覆盖 :buildSrc 与主工程）。
+      # 关键：不在 beforeSettings 中往空的 pluginManagement.repositories 注入仓库，
+      # 改为在 settingsEvaluated 中确保保留 gradlePluginPortal() 并将镜像排在其前。
       - name: Configure Gradle Maven Central mirror
         shell: bash
         run: |
@@ -117,7 +121,7 @@ jobs:
           cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
           def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2"
 
-          def applyMirror = { RepositoryHandler repos ->
+          def rewriteCentralUrls = { RepositoryHandler repos ->
               repos.all { ArtifactRepository repo ->
                   if (repo instanceof MavenArtifactRepository) {
                       def u = repo.url.toString()
@@ -127,33 +131,65 @@ jobs:
                       }
                   }
               }
-              def existing = repos.findByName("GoogleMavenCentralMirror")
+          }
+
+          def prependGoogleMirror = { RepositoryHandler repos ->
+              def existing = repos.find { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().startsWith(GOOGLE_MAVEN_CENTRAL)
+              }
               if (existing == null) {
                   existing = repos.maven {
                       name = "GoogleMavenCentralMirror"
                       url = uri(GOOGLE_MAVEN_CENTRAL)
                   }
               }
-              repos.remove(existing)
-              repos.addFirst(existing)
+              if (repos.size() > 0 && repos.get(0) != existing) {
+                  repos.remove(existing)
+                  repos.addFirst(existing)
+              }
           }
 
-          gradle.beforeSettings { settings ->
-              applyMirror(settings.pluginManagement.repositories)
-              applyMirror(settings.dependencyResolutionManagement.repositories)
+          def applyPluginMirror = { RepositoryHandler repos ->
+              rewriteCentralUrls(repos)
+              def hasPortal = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().contains("plugins.gradle.org")
+              }
+              if (!hasPortal) {
+                  repos.gradlePluginPortal()
+              }
+              prependGoogleMirror(repos)
+          }
+
+          def applyDepMirror = { RepositoryHandler repos, boolean onlyIfNonEmpty ->
+              rewriteCentralUrls(repos)
+              if (!onlyIfNonEmpty || !repos.isEmpty()) {
+                  prependGoogleMirror(repos)
+              }
           }
 
           gradle.settingsEvaluated { settings ->
-              applyMirror(settings.pluginManagement.repositories)
-              applyMirror(settings.dependencyResolutionManagement.repositories)
+              applyPluginMirror(settings.pluginManagement.repositories)
+              try {
+                  applyDepMirror(settings.dependencyResolutionManagement.repositories, true)
+              } catch (Throwable ignored) {
+                  // Repository container finalized or restricted
+              }
           }
 
           gradle.allprojects { proj ->
-              applyMirror(proj.buildscript.repositories)
+              rewriteCentralUrls(proj.buildscript.repositories)
               try {
-                  applyMirror(proj.repositories)
+                  rewriteCentralUrls(proj.repositories)
               } catch (Throwable ignored) {
                   // FAIL_ON_PROJECT_REPOS mode: already handled in settings above
+              }
+          }
+
+          gradle.afterProject { proj ->
+              try {
+                  applyDepMirror(proj.repositories, true)
+              } catch (Throwable ignored) {
+                  // FAIL_ON_PROJECT_REPOS mode or finalized repositories
               }
           }
           EOF
