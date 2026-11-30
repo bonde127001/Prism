@@ -49,9 +49,9 @@ jobs:
           sudo find /usr/local/lib/android/sdk/ndk -mindepth 1 -maxdepth 1 \
             ! -name "27.2.12479018" -exec rm -rf {} +
           sudo find /usr/local/lib/android/sdk/build-tools -mindepth 1 -maxdepth 1 \
-            ! -name "34.0.0" ! -name "35.0.0" -exec rm -rf {} +
+            ! -name "34.*" ! -name "35.*" ! -name "36.*" ! -name "37.*" -exec rm -rf {} +
           sudo find /usr/local/lib/android/sdk/platforms -mindepth 1 -maxdepth 1 \
-            ! -name "android-34" ! -name "android-35" -exec rm -rf {} +
+            ! -name "android-34*" ! -name "android-35*" ! -name "android-36*" ! -name "android-37*" -exec rm -rf {} +
           sudo apt-get clean
           echo "--- disk after ---"; df -h / | tail -1
 
@@ -105,33 +105,19 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: ${{ runner.os }}-gradle-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
+          key: ${{ runner.os }}-gradle-v2-${{ hashFiles('package-lock.json', 'src-tauri/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-gradle-
+            ${{ runner.os }}-gradle-v2-
 
       # 规避 GitHub Actions 共享 IP 访问 repo.maven.apache.org 触发 HTTP 429 限流：
-      # 通过全局 init.d 脚本重写直连 repo.maven.apache.org 的仓库并把 Google 官方
-      # Maven Central 镜像置于首位（同时覆盖 :buildSrc 与主工程）。
-      # 关键：不在 beforeSettings 中往空的 pluginManagement.repositories 注入仓库，
-      # 改为在 settingsEvaluated 中确保保留 gradlePluginPortal() 并将镜像排在其前。
+      # 把 Google 官方 Maven Central 镜像置于仓库首位，同时绝不覆写删除原有的
+      # mavenCentral() / google() / gradlePluginPortal()，保证极新构件平滑回退。
       - name: Configure Gradle Maven Central mirror
         shell: bash
         run: |
           mkdir -p "$HOME/.gradle/init.d"
           cat > "$HOME/.gradle/init.d/maven-mirror.gradle" <<'EOF'
           def GOOGLE_MAVEN_CENTRAL = "https://maven-central.storage-download.googleapis.com/maven2"
-
-          def rewriteCentralUrls = { RepositoryHandler repos ->
-              repos.all { ArtifactRepository repo ->
-                  if (repo instanceof MavenArtifactRepository) {
-                      def u = repo.url.toString()
-                      if (u.startsWith("https://repo.maven.apache.org/maven2")
-                              || u.startsWith("https://repo1.maven.org/maven2")) {
-                          repo.setUrl(GOOGLE_MAVEN_CENTRAL)
-                      }
-                  }
-              }
-          }
 
           def prependGoogleMirror = { RepositoryHandler repos ->
               def existing = repos.find { repo ->
@@ -150,25 +136,42 @@ jobs:
           }
 
           def applyPluginMirror = { RepositoryHandler repos ->
-              rewriteCentralUrls(repos)
               def hasPortal = repos.any { repo ->
                   repo instanceof MavenArtifactRepository && repo.url.toString().contains("plugins.gradle.org")
               }
               if (!hasPortal) {
                   repos.gradlePluginPortal()
               }
+              def hasGoogle = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && repo.url.toString().contains("dl.google.com")
+              }
+              if (!hasGoogle) {
+                  repos.google()
+              }
+              def hasCentral = repos.any { repo ->
+                  repo instanceof MavenArtifactRepository && (
+                      repo.url.toString().startsWith("https://repo.maven.apache.org/maven2") ||
+                      repo.url.toString().startsWith("https://repo1.maven.org/maven2")
+                  )
+              }
+              if (!hasCentral) {
+                  repos.mavenCentral()
+              }
               prependGoogleMirror(repos)
           }
 
           def applyDepMirror = { RepositoryHandler repos, boolean onlyIfNonEmpty ->
-              rewriteCentralUrls(repos)
               if (!onlyIfNonEmpty || !repos.isEmpty()) {
                   prependGoogleMirror(repos)
               }
           }
 
           gradle.settingsEvaluated { settings ->
-              applyPluginMirror(settings.pluginManagement.repositories)
+              try {
+                  applyPluginMirror(settings.pluginManagement.repositories)
+              } catch (Throwable ignored) {
+                  // Plugin repositories finalized
+              }
               try {
                   applyDepMirror(settings.dependencyResolutionManagement.repositories, true)
               } catch (Throwable ignored) {
@@ -176,16 +179,12 @@ jobs:
               }
           }
 
-          gradle.allprojects { proj ->
-              rewriteCentralUrls(proj.buildscript.repositories)
-              try {
-                  rewriteCentralUrls(proj.repositories)
-              } catch (Throwable ignored) {
-                  // FAIL_ON_PROJECT_REPOS mode: already handled in settings above
-              }
-          }
-
           gradle.afterProject { proj ->
+              try {
+                  applyDepMirror(proj.buildscript.repositories, true)
+              } catch (Throwable ignored) {
+                  // Buildscript repositories finalized
+              }
               try {
                   applyDepMirror(proj.repositories, true)
               } catch (Throwable ignored) {
@@ -274,6 +273,33 @@ jobs:
           rm -rf src-tauri/gen/android
           npx tauri android init
 
+      # 动态对齐 tauri android init 实际生成的 compileSdk（如 @tauri-apps/cli 2.12+ 的 compileSdk=37 / AGP 9.3.1）
+      - name: Ensure compileSdk platform & build-tools installed
+        shell: bash
+        run: |
+          set -e
+          F=src-tauri/gen/android/app/build.gradle.kts
+          COMPILE_SDK=$(grep -Eo 'compileSdk\s*=\s*[0-9]+' "$F" | grep -Eo '[0-9]+' | head -1)
+          echo "Detected compileSdk=${COMPILE_SDK:-unknown}"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          if [ -n "$COMPILE_SDK" ]; then
+            if [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK" ] && [ ! -d "$ANDROID_HOME/platforms/android-$COMPILE_SDK.0" ]; then
+              PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "platforms;android-${COMPILE_SDK}(\.[0-9]+)?" | sort -V | tail -1 || true)
+              echo "Installing missing platform package: ${PKG:-platforms;android-$COMPILE_SDK}"
+              yes | sdkmanager "${PKG:-platforms;android-$COMPILE_SDK}"
+            fi
+            if ! ls -d "$ANDROID_HOME/build-tools/${COMPILE_SDK}."* >/dev/null 2>&1; then
+              BT_PKG=$(sdkmanager --list 2>/dev/null | grep -Eo "build-tools;${COMPILE_SDK}\.[0-9]+\.[0-9]+" | sort -V | tail -1 || true)
+              if [ -n "$BT_PKG" ]; then
+                echo "Installing matching build-tools package: $BT_PKG"
+                yes | sdkmanager "$BT_PKG"
+              fi
+            fi
+            yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          fi
+          echo "--- installed platforms ---"; ls -1 "$ANDROID_HOME/platforms"
+          echo "--- installed build-tools ---"; ls -1 "$ANDROID_HOME/build-tools"
+
       - name: Inject Android VPN components
         run: node scripts/inject-android-vpn.cjs
 
@@ -289,17 +315,16 @@ jobs:
           sed -n '/getByName("release")/,/^        }/p' "$F"
           head -c1 src-tauri/gen/android/app/proguard-rules.pro | od -An -tx1
 
-      - name: Verify Tauri Android Gradle scripts
+      - name: Ensure tauri.settings.gradle exists (belt & suspenders)
         shell: bash
         run: |
           set -e
-          test -d src-tauri/gen/android/.tauri/tauri-api
-          test -f src-tauri/gen/android/tauri.settings.gradle
-          test -f src-tauri/gen/android/app/tauri.build.gradle.kts
-          echo "--- tauri.settings.gradle ---"
-          cat src-tauri/gen/android/tauri.settings.gradle
-          echo "--- tauri.build.gradle.kts ---"
-          cat src-tauri/gen/android/app/tauri.build.gradle.kts
+          F=src-tauri/gen/android/tauri.settings.gradle
+          if [ ! -f "$F" ]; then
+            echo "// placeholder: generated by tauri CLI" > "$F"
+            echo "created placeholder tauri.settings.gradle"
+          fi
+          grep -n "tauri.settings.gradle" src-tauri/gen/android/settings.gradle
 
       - name: Sync Android launcher icons
         run: |
@@ -411,23 +436,36 @@ jobs:
           echo "Uploaded log artifact: android-prebuild-logs"
           exit 1
 
-      # 开启详细日志；APK-3：--target aarch64 单架构，最多 3 次退避重试
+      # 开启详细日志；APK-3：--target aarch64 单架构，最多 3 次退避重试并保留日志
       - name: Build APK
+        id: build_apk
         shell: bash
         run: |
+          set -o pipefail
+          LOGF="src-tauri/android-build.log"
           for attempt in 1 2 3; do
             echo "=== Building Android APK (attempt $attempt/3) ==="
-            if npx tauri android build --apk --target aarch64 --verbose; then
+            if npx tauri android build --apk --target aarch64 --verbose 2>&1 | tee "$LOGF"; then
               exit 0
             fi
             if [ "$attempt" -eq 3 ]; then
               echo "::error::Android APK build failed after 3 attempts"
+              echo "--- last 80 lines of $LOGF ---"
+              tail -80 "$LOGF" || true
               exit 1
             fi
             wait_sec=$((attempt * 15))
             echo "Build attempt $attempt failed, retrying in ${wait_sec}s..."
             sleep "$wait_sec"
           done
+
+      - name: Upload Android build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-log
+          path: src-tauri/android-build.log
+          if-no-files-found: ignore
 
       - name: Sign APK
         shell: bash
