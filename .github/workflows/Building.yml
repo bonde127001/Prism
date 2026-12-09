@@ -14,6 +14,11 @@ on:
         description: 'Branch or Tag to build'
         required: true
         default: 'main'
+      upload_to_r2_staging:
+        description: 'Auto-upload installers & sanitized changelog draft to Prism R2 staging (await admin approval)'
+        required: false
+        type: boolean
+        default: true
   push:
     branches: [main]
     tags: ["v*"]
@@ -555,6 +560,51 @@ jobs:
           fail_on_unmatched_files: false
           overwrite_files: true
 
+      - name: Fetch R2 staging uploader (fallback for older tags)
+        if: >-
+          ((github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+          startsWith(github.ref, 'refs/tags/v')) &&
+          hashFiles('scripts/upload-release-staging.mjs') == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: main
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+          path: .prism-uploader
+          sparse-checkout: |
+            scripts/upload-release-staging.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Upload Android APK to Prism R2 staging
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+          startsWith(github.ref, 'refs/tags/v')
+        env:
+          PRISM_CI_RELEASE_TOKEN: ${{ secrets.PRISM_CI_RELEASE_TOKEN }}
+          PRISM_API_BASE: https://prism.sarl
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPLOADER="scripts/upload-release-staging.mjs"
+          [ -f "$UPLOADER" ] || UPLOADER=".prism-uploader/scripts/upload-release-staging.mjs"
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          SRC_COMMIT=$(git rev-parse HEAD)
+          APK_FILE=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*-signed.apk" | head -1)
+          if [ -z "$APK_FILE" ]; then
+            APK_FILE=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name "*.apk" | head -1)
+          fi
+          test -n "$APK_FILE"
+          node "$UPLOADER" artifact \
+            --version "$APP_VERSION" \
+            --tag "v${APP_VERSION}" \
+            --platform android \
+            --file "$APK_FILE" \
+            --filename "Prism-${APP_VERSION}-android-arm64.apk" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --commit "$SRC_COMMIT" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --optional-if-no-token
+
   ios:
     name: Build TrollStore IPA
     runs-on: macos-15
@@ -1041,6 +1091,47 @@ jobs:
           fail_on_unmatched_files: false
           overwrite_files: true
 
+      - name: Fetch R2 staging uploader (fallback for older tags)
+        if: >-
+          ((github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+          startsWith(github.ref, 'refs/tags/v')) &&
+          hashFiles('scripts/upload-release-staging.mjs') == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: main
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+          path: .prism-uploader
+          sparse-checkout: |
+            scripts/upload-release-staging.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Upload iOS IPA to Prism R2 staging
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+          startsWith(github.ref, 'refs/tags/v')
+        env:
+          PRISM_CI_RELEASE_TOKEN: ${{ secrets.PRISM_CI_RELEASE_TOKEN }}
+          PRISM_API_BASE: https://prism.sarl
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPLOADER="scripts/upload-release-staging.mjs"
+          [ -f "$UPLOADER" ] || UPLOADER=".prism-uploader/scripts/upload-release-staging.mjs"
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          SRC_COMMIT=$(git rev-parse HEAD)
+          IPA_FILE=$(find "$PWD" -maxdepth 1 -type f -name "Prism-*-TrollStore.ipa" | head -1)
+          test -n "$IPA_FILE"
+          node "$UPLOADER" artifact \
+            --version "$APP_VERSION" \
+            --tag "v${APP_VERSION}" \
+            --platform ios \
+            --file "$IPA_FILE" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --commit "$SRC_COMMIT" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --optional-if-no-token
+
   build-macos:
     name: Build macOS DMG (${{ matrix.arch }})
     runs-on: macos-15
@@ -1051,9 +1142,11 @@ jobs:
           - arch: aarch64
             target: aarch64-apple-darwin
             file_arch: arm64
+            r2_platform: macos-arm64
           - arch: x86_64
             target: x86_64-apple-darwin
             file_arch: x86_64
+            r2_platform: macos-x64
     steps:
       - uses: actions/checkout@v4
         with:
@@ -1203,3 +1296,99 @@ jobs:
           files: Prism_*_macOS_${{ matrix.arch }}.dmg
           fail_on_unmatched_files: false
           overwrite_files: true
+
+      - name: Fetch R2 staging uploader (fallback for older tags)
+        if: >-
+          ((github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+          startsWith(github.ref, 'refs/tags/v')) &&
+          hashFiles('scripts/upload-release-staging.mjs') == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: main
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+          path: .prism-uploader
+          sparse-checkout: |
+            scripts/upload-release-staging.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Upload macOS DMG to Prism R2 staging (${{ matrix.arch }})
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+          startsWith(github.ref, 'refs/tags/v')
+        env:
+          PRISM_CI_RELEASE_TOKEN: ${{ secrets.PRISM_CI_RELEASE_TOKEN }}
+          PRISM_API_BASE: https://prism.sarl
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPLOADER="scripts/upload-release-staging.mjs"
+          [ -f "$UPLOADER" ] || UPLOADER=".prism-uploader/scripts/upload-release-staging.mjs"
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          SRC_COMMIT=$(git rev-parse HEAD)
+          DMG_FILE=$(find "$PWD" -maxdepth 1 -type f -name "Prism_*_macOS_${{ matrix.arch }}.dmg" | head -1)
+          test -n "$DMG_FILE"
+          node "$UPLOADER" artifact \
+            --version "$APP_VERSION" \
+            --tag "v${APP_VERSION}" \
+            --platform "${{ matrix.r2_platform }}" \
+            --file "$DMG_FILE" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --commit "$SRC_COMMIT" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --optional-if-no-token
+
+  stage-changelog:
+    name: Stage Sanitized Changelog Draft
+    runs-on: ubuntu-24.04
+    needs: [android, ios, build-macos]
+    if: >-
+      always() &&
+      ((github.event_name == 'workflow_dispatch' && inputs.upload_to_r2_staging != false) ||
+      startsWith(github.ref, 'refs/tags/v')) &&
+      (needs.android.result == 'success' || needs.ios.result == 'success' || needs.build-macos.result == 'success')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: ${{ github.event.inputs.target_ref || 'main' }}
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+          fetch-depth: 0
+
+      - name: Fetch R2 staging uploader (fallback for older tags)
+        if: hashFiles('scripts/upload-release-staging.mjs') == ''
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.event.inputs.target_repo || 'chinaxsir/prism-Alpha' }}
+          ref: main
+          token: ${{ secrets.REMOTE_PAT || github.token }}
+          path: .prism-uploader
+          sparse-checkout: |
+            scripts/upload-release-staging.mjs
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Submit sanitized changelog draft (await admin review)
+        env:
+          PRISM_CI_RELEASE_TOKEN: ${{ secrets.PRISM_CI_RELEASE_TOKEN }}
+          PRISM_API_BASE: https://prism.sarl
+        shell: bash
+        run: |
+          set -euo pipefail
+          UPLOADER="scripts/upload-release-staging.mjs"
+          [ -f "$UPLOADER" ] || UPLOADER=".prism-uploader/scripts/upload-release-staging.mjs"
+          APP_VERSION=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+          SRC_COMMIT=$(git rev-parse HEAD)
+          node "$UPLOADER" changelog \
+            --version "$APP_VERSION" \
+            --tag "v${APP_VERSION}" \
+            --notes-file "release-notes/v${APP_VERSION}.txt" \
+            --commits-from-git \
+            --repo "${GITHUB_REPOSITORY}" \
+            --commit "$SRC_COMMIT" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --optional-if-no-token
